@@ -85,11 +85,11 @@ ANNOUNCEMENT_SET_POLAR_EXPRESS = "polar_express"
 
 POLAR_EXPRESS_ANNOUNCEMENT_NAMES = {
     0x00: "Random",
-    0x01: "This Is The Polar Express",
-    0x02: "All Aboard",
-    0x03: "Well You Coming",
-    0x04: "Tickets Please",
-    0x05: "First Gift Of Christmas",
+    0x01: "All Aboard This Is The Polar Express",
+    0x02: "Tickets Please",
+    0x03: "Watch Your Step",
+    0x04: "Well You Coming",
+    0x05: "This Is The Polar Express",
     0x06: "King Of The North Pole",
 }
 
