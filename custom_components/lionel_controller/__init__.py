@@ -3,12 +3,18 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 from typing import Any
 
 from bleak import BleakClient, BleakError
 from bleak_retry_connector import establish_connection, BleakClientWithServiceCache
 from homeassistant.components import bluetooth
-from homeassistant.components.bluetooth import BluetoothServiceInfoBleak, BluetoothChange
+from homeassistant.components.bluetooth import (
+    BluetoothCallbackMatcher,
+    BluetoothChange,
+    BluetoothScanningMode,
+    BluetoothServiceInfoBleak,
+)
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import CONF_NAME, Platform
 from homeassistant.core import HomeAssistant, callback
@@ -44,6 +50,9 @@ from .const import (
 _LOGGER = logging.getLogger(__name__)
 
 PLATFORMS: list[Platform] = [Platform.NUMBER, Platform.SWITCH, Platform.BUTTON, Platform.BINARY_SENSOR, Platform.SENSOR]
+
+# Minimum seconds between automatic reconnect attempts triggered by advertisements
+AUTO_RECONNECT_MIN_INTERVAL = 10.0
 
 
 @callback
@@ -82,6 +91,28 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     hass.data.setdefault(DOMAIN, {})
     hass.data[DOMAIN][entry.entry_id] = coordinator
 
+    # Reconnect automatically when the locomotive starts advertising again
+    # (e.g. after it was powered off and back on).
+    entry.async_on_unload(
+        bluetooth.async_register_callback(
+            hass,
+            coordinator.async_handle_advertisement,
+            BluetoothCallbackMatcher(address=mac_address.upper(), connectable=True),
+            BluetoothScanningMode.ACTIVE,
+        )
+    )
+    # Mark the train disconnected when Home Assistant stops seeing it
+    entry.async_on_unload(
+        bluetooth.async_track_unavailable(
+            hass,
+            coordinator.async_handle_unavailable,
+            mac_address.upper(),
+            connectable=True,
+        )
+    )
+    # Rebuild entities (e.g. announcement names) when options change
+    entry.async_on_unload(entry.add_update_listener(_async_options_updated))
+
     # Register services
     async def reload_integration_service(call):
         """Service to reload the integration for better reconnection."""
@@ -94,6 +125,11 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
     return True
+
+
+async def _async_options_updated(hass: HomeAssistant, entry: ConfigEntry) -> None:
+    """Reload the entry when options change."""
+    await hass.config_entries.async_reload(entry.entry_id)
 
 
 async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
@@ -125,6 +161,10 @@ class LionelTrainCoordinator:
         self._lock = asyncio.Lock()
         self._retry_count = 0
         self._update_callbacks = set()
+        self._connect_task: asyncio.Task | None = None
+        self._last_auto_connect = 0.0
+        self._shutting_down = False
+        self._user_disconnected = False  # Disconnect button pressed: don't auto-reconnect
         
         # State tracking
         self._speed = 0
@@ -266,66 +306,125 @@ class LionelTrainCoordinator:
 
     async def async_shutdown(self) -> None:
         """Shut down the coordinator."""
-        if self._client and self._client.is_connected:
-            await self._client.disconnect()
+        self._shutting_down = True
+        if self._connect_task and not self._connect_task.done():
+            self._connect_task.cancel()
+        await self._async_teardown_client()
+
+    @callback
+    def async_handle_advertisement(
+        self, service_info: BluetoothServiceInfoBleak, change: BluetoothChange
+    ) -> None:
+        """Reconnect when the train advertises and we are not connected."""
+        if self._shutting_down or self._user_disconnected or self.connected or self._lock.locked():
+            return
+        if self._connect_task and not self._connect_task.done():
+            return
+        now = time.monotonic()
+        if now - self._last_auto_connect < AUTO_RECONNECT_MIN_INTERVAL:
+            return
+        self._last_auto_connect = now
+        _LOGGER.debug("Saw advertisement from %s while disconnected; reconnecting", self.mac_address)
+        self._connect_task = self.hass.async_create_background_task(
+            self._async_auto_connect(), f"lionel_controller reconnect {self.mac_address}"
+        )
+
+    @callback
+    def async_handle_unavailable(self, service_info: BluetoothServiceInfoBleak) -> None:
+        """Handle Home Assistant no longer seeing the train."""
+        _LOGGER.debug("Train %s is no longer being seen by Bluetooth", self.mac_address)
+        if self._connected:
+            self._connected = False
+            self._notify_state_change()
+
+    async def _async_auto_connect(self) -> None:
+        """Background reconnect attempt."""
+        try:
+            await self._async_connect()
+        except (BleakError, asyncio.TimeoutError) as err:
+            _LOGGER.debug("Automatic reconnect to %s failed: %s", self.mac_address, err)
+
+    def _on_disconnect(self, client: BleakClient) -> None:
+        """Handle the BLE link dropping (train powered off, out of range, etc.)."""
+        if client is not self._client:
+            return  # A stale client we already replaced
+        _LOGGER.info("Disconnected from Lionel train at %s", self.mac_address)
         self._connected = False
+        self._notify_state_change()
+
+    async def _async_teardown_client(self) -> None:
+        """Drop the current client, disconnecting it if needed."""
+        client, self._client = self._client, None
+        self._connected = False
+        if client is not None:
+            try:
+                if client.is_connected:
+                    await client.disconnect()
+            except Exception as err:  # noqa: BLE001 - expected if the train is gone
+                _LOGGER.debug("Error disconnecting stale client: %s", err)
 
     async def _async_connect(self) -> None:
-        """Connect to the train."""
+        """Connect to the train (acquires the lock)."""
         async with self._lock:
-            if self._connected:
-                return
+            await self._async_connect_locked()
 
-            # Get a fresh BLE device reference
+    async def _async_connect_locked(self) -> None:
+        """Connect to the train. Caller must hold self._lock."""
+        if self.connected:
+            return
+
+        # Throw away any stale client left over from before a power cycle
+        await self._async_teardown_client()
+
+        # Get a fresh BLE device reference
+        ble_device = bluetooth.async_ble_device_from_address(
+            self.hass, self.mac_address, connectable=True
+        )
+
+        if not ble_device:
+            _LOGGER.debug("Device not found in cache, attempting fresh lookup")
+            await asyncio.sleep(0.5)
             ble_device = bluetooth.async_ble_device_from_address(
                 self.hass, self.mac_address, connectable=True
             )
-            
-            if not ble_device:
-                # Try to scan for the device if not found in cache
-                _LOGGER.debug("Device not found in cache, attempting fresh lookup")
-                await asyncio.sleep(0.5)  # Brief delay before retry
-                ble_device = bluetooth.async_ble_device_from_address(
-                    self.hass, self.mac_address, connectable=True
-                )
-                
-            if not ble_device:
-                raise BleakError(f"Could not find Bluetooth device with address {self.mac_address}")
 
+        if not ble_device:
+            raise BleakError(f"Could not find Bluetooth device with address {self.mac_address}")
+
+        try:
+            _LOGGER.debug("Establishing connection to %s", self.mac_address)
+            self._client = await establish_connection(
+                BleakClientWithServiceCache,
+                ble_device,
+                self.mac_address,
+                disconnected_callback=self._on_disconnect,
+                max_attempts=3,
+            )
+
+            # Read device information if available
+            await self._read_device_info()
+
+            # Log all BLE services and characteristics for debugging
+            await self._log_ble_characteristics()
+
+            # Set up notification handler for status updates
             try:
-                _LOGGER.debug("Establishing connection to %s", self.mac_address)
-                self._client = await establish_connection(
-                    BleakClientWithServiceCache,
-                    ble_device,
-                    self.mac_address,
-                    max_attempts=3,
+                await self._client.start_notify(
+                    NOTIFY_CHARACTERISTIC_UUID, self._notification_handler
                 )
-                
-                # Read device information if available
-                await self._read_device_info()
-                
-                # Log all BLE services and characteristics for debugging
-                await self._log_ble_characteristics()
-                
-                # Set up notification handler for status updates
-                try:
-                    # Always use the known-good notify characteristic UUID
-                    notify_char_uuid = NOTIFY_CHARACTERISTIC_UUID
-                    await self._client.start_notify(
-                        notify_char_uuid, self._notification_handler
-                    )
-                    _LOGGER.info("📡 Set up notifications on %s", notify_char_uuid)
-                except BleakError as err:
-                    _LOGGER.debug("Could not set up notifications (train may not support them): %s", err)
-                
-                self._connected = True
-                self._retry_count = 0
-                _LOGGER.info("Connected to Lionel train at %s", self.mac_address)
-
+                _LOGGER.info("📡 Set up notifications on %s", NOTIFY_CHARACTERISTIC_UUID)
             except BleakError as err:
-                _LOGGER.error("Failed to connect to train: %s", err)
-                self._connected = False
-                raise
+                _LOGGER.debug("Could not set up notifications (train may not support them): %s", err)
+
+            self._connected = True
+            self._retry_count = 0
+            _LOGGER.info("Connected to Lionel train at %s", self.mac_address)
+            self._notify_state_change()
+
+        except (BleakError, asyncio.TimeoutError) as err:
+            _LOGGER.error("Failed to connect to train: %s", err)
+            await self._async_teardown_client()
+            raise
 
     async def _notification_handler(self, sender: int, data: bytearray) -> None:
         """Handle notifications from the train."""
@@ -490,12 +589,13 @@ class LionelTrainCoordinator:
 
     async def async_send_command(self, command_data: list[int]) -> bool:
         """Send a command to the train."""
+        self._user_disconnected = False
         async with self._lock:
             # Try to connect if not connected
             if not self.connected:
                 try:
-                    await self._async_connect()
-                except BleakError as err:
+                    await self._async_connect_locked()
+                except (BleakError, asyncio.TimeoutError) as err:
                     _LOGGER.error("Failed to connect before sending command: %s", err)
                     return False
 
@@ -519,7 +619,7 @@ class LionelTrainCoordinator:
                     
                     return True
 
-                except BleakError as err:
+                except (BleakError, asyncio.TimeoutError, AttributeError) as err:
                     _LOGGER.warning("Failed to send command to %s (attempt %d/%d): %s", 
                                   write_char_uuid, attempt + 1, max_retries, err)
                     self._connected = False
@@ -528,8 +628,8 @@ class LionelTrainCoordinator:
                     if attempt < max_retries - 1:
                         try:
                             await asyncio.sleep(0.5 * (attempt + 1))  # Exponential backoff
-                            await self._async_connect()
-                        except BleakError:
+                            await self._async_connect_locked()
+                        except (BleakError, asyncio.TimeoutError):
                             _LOGGER.debug("Reconnection attempt %d failed", attempt + 1)
                             continue
                     else:
@@ -594,87 +694,38 @@ class LionelTrainCoordinator:
     async def async_disconnect(self) -> bool:
         """Disconnect from train."""
         command = build_simple_command(0x4B, [0x00, 0x00])
-        return await self.async_send_command(command)
+        success = await self.async_send_command(command)
+        if success:
+            # Stay disconnected (e.g. to hand the train to the LionChief app)
+            # until Reconnect is pressed or another command is sent.
+            self._user_disconnected = True
+        return success
 
     async def async_force_reconnect(self) -> bool:
-        """Force reconnection to the train."""
+        """Drop any existing connection and connect again from scratch."""
         _LOGGER.info("Force reconnecting to Lionel train at %s", self.mac_address)
-        
-        # Clear connection state first - don't try to send disconnect commands
-        # since the locomotive might already be disconnected/powered off
-        self._connected = False
-        if self._client:
-            try:
-                if self._client.is_connected:
-                    await self._client.disconnect()
-                    _LOGGER.debug("Disconnected existing client")
-            except Exception as err:
-                _LOGGER.debug("Error disconnecting client (expected if already disconnected): %s", err)
-            finally:
-                self._client = None
-        
-        # Wait for any existing connections to clear
+        self._user_disconnected = False
+        if self._connect_task and not self._connect_task.done():
+            self._connect_task.cancel()
+
+        async with self._lock:
+            await self._async_teardown_client()
+        self._notify_state_change()
         await asyncio.sleep(1.0)
-        
-        # Now try to establish a fresh connection
+
         max_attempts = 5
         for attempt in range(max_attempts):
             try:
-                _LOGGER.debug("Connection attempt %d/%d", attempt + 1, max_attempts)
-                
-                # Get fresh device reference
-                ble_device = bluetooth.async_ble_device_from_address(
-                    self.hass, self.mac_address, connectable=True
-                )
-                
-                if not ble_device:
-                    if attempt < max_attempts - 1:
-                        wait_time = (attempt + 1) * 1.0  # 1s, 2s, 3s, 4s delays
-                        _LOGGER.debug("Device not found, waiting %s seconds before retry", wait_time)
-                        await asyncio.sleep(wait_time)
-                        continue
-                    else:
-                        raise BleakError(f"Could not find Bluetooth device {self.mac_address}")
-                
-                # Establish fresh connection
                 async with self._lock:
-                    _LOGGER.debug("Establishing connection to %s", self.mac_address)
-                    self._client = await establish_connection(
-                        BleakClientWithServiceCache,
-                        ble_device,
-                        self.mac_address,
-                        max_attempts=3,
-                    )
-                    
-                    # Set up notification handler
-                    try:
-                        await self._client.start_notify(
-                            NOTIFY_CHARACTERISTIC_UUID, self._notification_handler
-                        )
-                    except BleakError:
-                        _LOGGER.debug("Could not set up notifications")
-                    
-                    # Read device information
-                    await self._read_device_info()
-                    
-                    self._connected = True
-                    self._retry_count = 0
-                    _LOGGER.info("Successfully reconnected to train")
-                    
-                    # Notify all entities of the reconnection
-                    self._notify_state_change()
-                    return True
-                    
-            except BleakError as err:
-                _LOGGER.debug("Connection attempt %d failed: %s", attempt + 1, err)
+                    await self._async_connect_locked()
+                _LOGGER.info("Successfully reconnected to train")
+                return True
+            except (BleakError, asyncio.TimeoutError) as err:
+                _LOGGER.debug("Connection attempt %d/%d failed: %s", attempt + 1, max_attempts, err)
                 if attempt < max_attempts - 1:
-                    wait_time = (attempt + 1) * 2.0  # 2s, 4s, 6s, 8s delays
-                    _LOGGER.debug("Waiting %s seconds before retry", wait_time)
-                    await asyncio.sleep(wait_time)
-                else:
-                    _LOGGER.error("Failed to reconnect after %d attempts: %s", max_attempts, err)
-                    return False
-                    
+                    await asyncio.sleep((attempt + 1) * 2.0)  # 2s, 4s, 6s, 8s
+
+        _LOGGER.error("Failed to reconnect to %s after %d attempts", self.mac_address, max_attempts)
         return False
 
     # Advanced feature control methods

@@ -77,6 +77,22 @@ ANNOUNCEMENTS = {
     "Penna Flyer": {"code": 0x06, "name": "Penna Flyer"},
 }
 
+# Announcement sets. Codes are the same on every LionChief engine; the clip
+# each code plays is stored in the locomotive, so only the labels differ.
+CONF_ANNOUNCEMENT_SET = "announcement_set"
+ANNOUNCEMENT_SET_STANDARD = "standard"
+ANNOUNCEMENT_SET_POLAR_EXPRESS = "polar_express"
+
+POLAR_EXPRESS_ANNOUNCEMENT_NAMES = {
+    0x00: "Random",
+    0x01: "This Is The Polar Express",
+    0x02: "All Aboard",
+    0x03: "Well You Coming",
+    0x04: "Tickets Please",
+    0x05: "First Gift Of Christmas",
+    0x06: "King Of The North Pole",
+}
+
 # Command building helper functions
 def calculate_checksum(command_code: int, parameters: list[int] = None) -> int:
     """Calculate proper Lionel checksum based on protocol."""
