@@ -11,6 +11,7 @@ from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
 from . import LionelTrainCoordinator
+from .entity import LionelCoordinatorListenerMixin
 from .const import DOMAIN
 
 _LOGGER = logging.getLogger(__name__)
@@ -34,7 +35,7 @@ async def async_setup_entry(
     async_add_entities(switches, True)
 
 
-class LionelTrainSwitchBase(SwitchEntity):
+class LionelTrainSwitchBase(LionelCoordinatorListenerMixin, SwitchEntity):
     """Base class for Lionel Train switches."""
 
     _attr_has_entity_name = True

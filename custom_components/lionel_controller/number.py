@@ -11,6 +11,7 @@ from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
 from . import LionelTrainCoordinator
+from .entity import LionelCoordinatorListenerMixin
 from .const import DOMAIN
 
 _LOGGER = logging.getLogger(__name__)
@@ -35,7 +36,7 @@ async def async_setup_entry(
     ], True)
 
 
-class LionelTrainThrottle(NumberEntity):
+class LionelTrainThrottle(LionelCoordinatorListenerMixin, NumberEntity):
     """Representation of a Lionel Train throttle as a number entity."""
 
     _attr_has_entity_name = True
@@ -56,12 +57,6 @@ class LionelTrainThrottle(NumberEntity):
             "name": name,
             **coordinator.device_info,
         }
-        # Register for state updates
-        self._coordinator.add_update_callback(self.async_write_ha_state)
-
-    async def async_will_remove_from_hass(self) -> None:
-        """Entity being removed from hass."""
-        self._coordinator.remove_update_callback(self.async_write_ha_state)
 
     @property
     def available(self) -> bool:
@@ -79,7 +74,7 @@ class LionelTrainThrottle(NumberEntity):
         self.async_write_ha_state()
 
 
-class LionelTrainMasterVolume(NumberEntity):
+class LionelTrainMasterVolume(LionelCoordinatorListenerMixin, NumberEntity):
     """Representation of master volume control."""
 
     _attr_has_entity_name = True
@@ -116,7 +111,7 @@ class LionelTrainMasterVolume(NumberEntity):
         self.async_write_ha_state()
 
 
-class LionelTrainHornVolume(NumberEntity):
+class LionelTrainHornVolume(LionelCoordinatorListenerMixin, NumberEntity):
     """Representation of horn volume control."""
 
     _attr_has_entity_name = True
@@ -154,7 +149,7 @@ class LionelTrainHornVolume(NumberEntity):
         self.async_write_ha_state()
 
 
-class LionelTrainBellVolume(NumberEntity):
+class LionelTrainBellVolume(LionelCoordinatorListenerMixin, NumberEntity):
     """Representation of bell volume control."""
 
     _attr_has_entity_name = True
@@ -192,7 +187,7 @@ class LionelTrainBellVolume(NumberEntity):
         self.async_write_ha_state()
 
 
-class LionelTrainSpeechVolume(NumberEntity):
+class LionelTrainSpeechVolume(LionelCoordinatorListenerMixin, NumberEntity):
     """Representation of speech volume control."""
 
     _attr_has_entity_name = True
@@ -230,7 +225,7 @@ class LionelTrainSpeechVolume(NumberEntity):
         self.async_write_ha_state()
 
 
-class LionelTrainEngineVolume(NumberEntity):
+class LionelTrainEngineVolume(LionelCoordinatorListenerMixin, NumberEntity):
     """Representation of engine volume control."""
 
     _attr_has_entity_name = True

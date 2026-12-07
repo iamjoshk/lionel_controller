@@ -24,5 +24,16 @@
       "already_configured": "Device is already configured",
       "not_lionel_device": "This device is not a Lionel LionChief locomotive"
     }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Lionel Train Options",
+        "description": "Choose which announcement names to show. The sounds come from the locomotive itself; this only changes the button labels.",
+        "data": {
+          "announcement_set": "Announcement set"
+        }
+      }
+    }
   }
 }

@@ -13,6 +13,7 @@ from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
 from . import LionelTrainCoordinator
+from .entity import LionelCoordinatorListenerMixin
 from .const import DOMAIN
 
 _LOGGER = logging.getLogger(__name__)
@@ -30,7 +31,7 @@ async def async_setup_entry(
     async_add_entities([LionelTrainConnectionSensor(coordinator, name)], True)
 
 
-class LionelTrainConnectionSensor(BinarySensorEntity):
+class LionelTrainConnectionSensor(LionelCoordinatorListenerMixin, BinarySensorEntity):
     """Binary sensor for Lionel Train connection status."""
 
     _attr_has_entity_name = True
@@ -46,12 +47,6 @@ class LionelTrainConnectionSensor(BinarySensorEntity):
             "name": device_name,
             **coordinator.device_info,
         }
-        # Register for state updates
-        self._coordinator.add_update_callback(self.async_write_ha_state)
-
-    async def async_will_remove_from_hass(self) -> None:
-        """Entity being removed from hass."""
-        self._coordinator.remove_update_callback(self.async_write_ha_state)
 
     @property
     def is_on(self) -> bool:

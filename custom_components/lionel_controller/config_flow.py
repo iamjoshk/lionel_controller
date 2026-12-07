@@ -11,11 +11,14 @@ from homeassistant import config_entries
 from homeassistant.components import bluetooth
 from homeassistant.components.bluetooth import BluetoothServiceInfoBleak
 from homeassistant.const import CONF_NAME
-from homeassistant.core import HomeAssistant
+from homeassistant.core import HomeAssistant, callback
 from homeassistant.data_entry_flow import FlowResult
 from homeassistant.exceptions import HomeAssistantError
 
 from .const import (
+    ANNOUNCEMENT_SET_POLAR_EXPRESS,
+    ANNOUNCEMENT_SET_STANDARD,
+    CONF_ANNOUNCEMENT_SET,
     CONF_MAC_ADDRESS,
     CONF_SERVICE_UUID,
     DEFAULT_NAME,
@@ -90,6 +93,14 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
     """Handle a config flow for Lionel Train Controller."""
 
     VERSION = 1
+
+    @staticmethod
+    @callback
+    def async_get_options_flow(
+        config_entry: config_entries.ConfigEntry,
+    ) -> config_entries.OptionsFlow:
+        """Return the options flow."""
+        return LionelOptionsFlow()
 
     def __init__(self) -> None:
         """Initialize the config flow."""
@@ -185,6 +196,39 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 "name": device_name,
                 "address": discovery_info.address,
             },
+        )
+
+
+class LionelOptionsFlow(config_entries.OptionsFlow):
+    """Options for an existing train (announcement labels)."""
+
+    async def async_step_init(
+        self, user_input: dict[str, Any] | None = None
+    ) -> FlowResult:
+        """Manage the options."""
+        if user_input is not None:
+            return self.async_create_entry(title="", data=user_input)
+
+        current = self.config_entry.options.get(CONF_ANNOUNCEMENT_SET)
+        if current is None:
+            current = (
+                ANNOUNCEMENT_SET_POLAR_EXPRESS
+                if "polar" in self.config_entry.title.lower()
+                else ANNOUNCEMENT_SET_STANDARD
+            )
+
+        return self.async_show_form(
+            step_id="init",
+            data_schema=vol.Schema(
+                {
+                    vol.Required(CONF_ANNOUNCEMENT_SET, default=current): vol.In(
+                        {
+                            ANNOUNCEMENT_SET_STANDARD: "Standard LionChief",
+                            ANNOUNCEMENT_SET_POLAR_EXPRESS: "The Polar Express",
+                        }
+                    )
+                }
+            ),
         )
 
 
