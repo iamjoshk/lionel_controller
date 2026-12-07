@@ -372,6 +372,27 @@ class LionelTrainCoordinator:
             except Exception as err:  # noqa: BLE001 - expected if the train is gone
                 _LOGGER.debug("Error disconnecting stale client: %s", err)
 
+    def _has_write_characteristic(self) -> bool:
+        """Return True if the connected client exposes the command characteristic."""
+        try:
+            return (
+                self._client is not None
+                and self._client.services.get_characteristic(WRITE_CHARACTERISTIC_UUID)
+                is not None
+            )
+        except BleakError:
+            return False  # Services not resolved
+
+    async def _async_clear_cache_and_teardown(self) -> None:
+        """Forget cached GATT services for this train, then drop the client."""
+        client = self._client
+        if isinstance(client, BleakClientWithServiceCache):
+            try:
+                await client.clear_cache()
+            except Exception as err:  # noqa: BLE001 - best effort
+                _LOGGER.debug("Error clearing service cache: %s", err)
+        await self._async_teardown_client()
+
     async def _async_connect(self) -> None:
         """Connect to the train (acquires the lock)."""
         async with self._lock:
@@ -409,6 +430,30 @@ class LionelTrainCoordinator:
                 disconnected_callback=self._on_disconnect,
                 max_attempts=3,
             )
+
+            # The service list may come from a cache that went stale (e.g. after
+            # the train was power cycled). If the command characteristic is
+            # missing, clear the cache and reconnect with fresh service discovery.
+            if not self._has_write_characteristic():
+                _LOGGER.warning(
+                    "Command characteristic missing on %s (stale service cache); "
+                    "clearing cache and reconnecting",
+                    self.mac_address,
+                )
+                await self._async_clear_cache_and_teardown()
+                self._client = await establish_connection(
+                    BleakClientWithServiceCache,
+                    ble_device,
+                    self.mac_address,
+                    disconnected_callback=self._on_disconnect,
+                    max_attempts=3,
+                    use_services_cache=False,
+                )
+                if not self._has_write_characteristic():
+                    raise BleakError(
+                        f"Characteristic {WRITE_CHARACTERISTIC_UUID} not found on "
+                        f"{self.mac_address} even after refreshing services"
+                    )
 
             # Read device information if available
             await self._read_device_info()
@@ -637,7 +682,10 @@ class LionelTrainCoordinator:
                     _LOGGER.warning("Failed to send command to %s (attempt %d/%d): %s", 
                                   write_char_uuid, attempt + 1, max_retries, err)
                     self._connected = False
-                    
+                    if "not found" in str(err).lower():
+                        # Stale service cache: make the reconnect rediscover services
+                        await self._async_clear_cache_and_teardown()
+
                     # Try to reconnect on subsequent attempts
                     if attempt < max_retries - 1:
                         try:
