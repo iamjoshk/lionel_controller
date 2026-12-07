@@ -332,6 +332,15 @@ class LionelTrainCoordinator:
     @callback
     def async_handle_unavailable(self, service_info: BluetoothServiceInfoBleak) -> None:
         """Handle Home Assistant no longer seeing the train."""
+        if self._client is not None and self._client.is_connected:
+            # A connected train usually stops advertising, so Home Assistant
+            # stops "seeing" it even though our link is fine. Ignore that;
+            # the BLE disconnect callback reports real link loss.
+            _LOGGER.debug(
+                "Bluetooth reports %s unavailable but the link is up; ignoring",
+                self.mac_address,
+            )
+            return
         _LOGGER.debug("Train %s is no longer being seen by Bluetooth", self.mac_address)
         if self._connected:
             self._connected = False
@@ -429,6 +438,11 @@ class LionelTrainCoordinator:
     async def _notification_handler(self, sender: int, data: bytearray) -> None:
         """Handle notifications from the train."""
         _LOGGER.debug("Received notification: %s", data.hex())
+
+        # Data arriving proves the link is up; recover if we had marked it down
+        if not self._connected and self._client is not None and self._client.is_connected:
+            _LOGGER.debug("Notification received while marked disconnected; restoring")
+            self._connected = True
         
         # Store the raw notification hex string
         self._last_notification_hex = data.hex()

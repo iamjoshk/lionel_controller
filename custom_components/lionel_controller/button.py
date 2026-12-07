@@ -10,6 +10,7 @@ from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
 from . import LionelTrainCoordinator
+from .entity import LionelCoordinatorListenerMixin
 from .const import (
     ANNOUNCEMENT_SET_POLAR_EXPRESS,
     ANNOUNCEMENT_SET_STANDARD,
@@ -56,7 +57,7 @@ async def async_setup_entry(
     async_add_entities(buttons, True)
 
 
-class LionelTrainButtonBase(ButtonEntity):
+class LionelTrainButtonBase(LionelCoordinatorListenerMixin, ButtonEntity):
     """Base class for Lionel Train buttons."""
 
     _attr_has_entity_name = True
